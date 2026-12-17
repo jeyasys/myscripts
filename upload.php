@@ -7,9 +7,11 @@ declare(strict_types=1);
  * existing Duplicator backup. It compares the uploaded installer to the
  * matching installer embedded in that backup before saving the original file.
  * Set upload_max_filesize=20M and post_max_size=21M or more.
+ * This uploader expires 30 minutes after its server-side modification time.
  */
 
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+const UPLOADER_LIFETIME_SECONDS = 30 * 60;
 const LEGACY_UPLOAD_HEADER = "<?php http_response_code(404); exit; __halt_compiler();\n";
 
 /** Compare a browser upload against one named, root-level Duplicator member. */
@@ -307,6 +309,54 @@ function respond(int $code, string $message, ?string $file = null): void
     exit;
 }
 
+function uploader_remaining_ms(array $state): int
+{
+    $secondsLeft = $state['mtime'] + UPLOADER_LIFETIME_SECONDS - microtime(true);
+    return (int) ceil(max(0, $secondsLeft) * 1000);
+}
+
+function uploader_version(array $state): string
+{
+    return implode(':', [$state['dev'], $state['ino'], $state['mtime'], $state['ctime'], $state['size']]);
+}
+
+function remove_uploader(array $expected): bool
+{
+    clearstatcache(true, __FILE__);
+    $current = @stat(__FILE__);
+    if ($current === false) {
+        return !is_file(__FILE__);
+    }
+    if (uploader_version($current) !== uploader_version($expected)) {
+        return false;
+    }
+    if (function_exists('opcache_invalidate')) {
+        @opcache_invalidate(__FILE__, true);
+    }
+    if (@unlink(__FILE__)) {
+        return true;
+    }
+    clearstatcache(true, __FILE__);
+    return !is_file(__FILE__);
+}
+
+function active_uploader(?string $stage = null): array
+{
+    clearstatcache(true, __FILE__);
+    $state = @stat(__FILE__);
+    if ($state !== false && uploader_remaining_ms($state) > 0) {
+        return $state;
+    }
+    if ($stage !== null) {
+        @unlink($stage);
+    }
+    if ($state === false) {
+        stop(410, 'The uploader is no longer available.');
+    }
+    $removed = remove_uploader($state);
+    stop(410, $removed ? 'The uploader expired and was deleted.' : 'The uploader expired. PHP could not remove the file.');
+}
+
 function zip_matches_installer(string $archive, string $member, string $installer): bool
 {
     if (!class_exists('ZipArchive')) {
@@ -365,8 +415,24 @@ function matches_legacy_wrapper(string $path, string $name, string $installer): 
     }
 }
 
+function installer_saved(int $code, string $message, string $name): void
+{
+    $script = $_SERVER['SCRIPT_NAME'] ?? '';
+    $lastSlash = strrpos($script, '/');
+    if ($lastSlash !== false && $script[0] === '/') {
+        $directory = trim(substr($script, 0, $lastSlash), '/');
+        $segments = array_map(static function (string $segment): string {
+            return rawurlencode(rawurldecode($segment));
+        }, explode('/', $directory));
+        $prefix = $directory === '' ? '/' : '/' . implode('/', $segments) . '/';
+        header('X-LiteSpeed-Purge: url=' . $prefix . rawurlencode($name));
+    }
+    respond($code, $message, $name);
+}
+
 function publish_installer(string $name, string $installer): void
 {
+    active_uploader();
     $target = __DIR__ . DIRECTORY_SEPARATOR . $name;
     if (is_link($target)) {
         respond(409, 'A different file already uses this name.');
@@ -374,7 +440,7 @@ function publish_installer(string $name, string $installer): void
     $replaceWrapper = false;
     if (file_exists($target)) {
         if (is_file($target) && @file_get_contents($target, false, null, 0, strlen($installer) + 1) === $installer) {
-            respond(200, 'Already saved.', $name);
+            installer_saved(200, 'Already saved.', $name);
         }
         $replaceWrapper = is_file($target) && matches_legacy_wrapper($target, $name, $installer);
         if (!$replaceWrapper) {
@@ -392,6 +458,7 @@ function publish_installer(string $name, string $installer): void
     $closed = fclose($writer);
     $saved = false;
     if ($written === strlen($installer) && $closed) {
+        active_uploader($stage);
         // The stage contains only bytes already verified against the backup.
         @chmod($stage, 0644);
         if ($replaceWrapper) {
@@ -416,7 +483,7 @@ function publish_installer(string $name, string $installer): void
     if (!$saved) {
         respond(500, 'PHP could not publish the installer in this folder.');
     }
-    respond(201, 'Saved.', $name);
+    installer_saved(201, 'Saved.', $name);
 }
 
 header('Cache-Control: no-store');
@@ -430,6 +497,7 @@ if (!in_array($https, ['on', '1'], true) && !$localDevelopment) {
     stop(403, 'HTTPS is required.');
 }
 
+$uploader = active_uploader();
 $passwordHash = '$2y$12$hnz1j6JVFV8/95Vta8avIu5gwTcUqY7r5t.0RYEWEFO/lqWnKyLqK';
 if (($_SERVER['PHP_AUTH_USER'] ?? '') !== 'upload'
     || !password_verify($_SERVER['PHP_AUTH_PW'] ?? '', $passwordHash)) {
@@ -438,6 +506,26 @@ if (($_SERVER['PHP_AUTH_USER'] ?? '') !== 'upload'
 }
 
 $method = $_SERVER['REQUEST_METHOD'] ?? '';
+$action = $_GET['action'] ?? '';
+$deleteToken = hash_hmac('sha256', __FILE__ . ':' . uploader_version($uploader), $passwordHash);
+if ($action === 'delete') {
+    if ($method !== 'POST') {
+        header('Allow: POST');
+        stop(405, 'Use the delete button to remove the uploader.');
+    }
+    if (!hash_equals($deleteToken, $_SERVER['HTTP_X_UPLOAD_DELETE'] ?? '')) {
+        stop(403, 'Delete request rejected. Reload the uploader and try again.');
+    }
+    if (!remove_uploader($uploader)) {
+        stop(500, 'PHP could not remove this uploader.');
+    }
+    stop(200, 'Uploader deleted.');
+}
+if ($method === 'GET' && $action === 'expiry') {
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode(['remainingMs' => uploader_remaining_ms(active_uploader())]);
+    exit;
+}
 if ($method === 'POST') {
     if (($_SERVER['HTTP_X_UPLOAD_REQUEST'] ?? '') !== '1') {
         respond(403, 'Upload request rejected.');
@@ -524,11 +612,17 @@ if ($method !== 'GET') {
     input,button{font:inherit}
     input{max-width:100%;margin:0 0 1rem}
     button{display:block;padding:.45rem .8rem;cursor:pointer}
+    .controls:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:.75rem}
     li{margin:.5rem 0;overflow-wrap:anywhere}
   </style>
 </head>
 <body>
   <h1>Upload Duplicator installers</h1>
+  <div class="controls" id="uploader-controls">
+    <button id="delete-uploader" type="button">Delete this uploader</button>
+    <span>Expires in <span id="time-left">30:00</span></span>
+  </div>
+  <p id="uploader-status" role="status" hidden></p>
   <p>Place each matching backup in this folder before submitting its installer.</p>
   <form id="upload-form">
     <label for="files">Choose installers (20 MB maximum per file)</label>
@@ -542,7 +636,86 @@ if ($method !== 'GET') {
     const picker = document.getElementById('files');
     const button = form.querySelector('button');
     const results = document.getElementById('results');
+    const controls = document.getElementById('uploader-controls');
+    const deleteButton = document.getElementById('delete-uploader');
+    const timeLeft = document.getElementById('time-left');
+    const status = document.getElementById('uploader-status');
     const maxBytes = <?= MAX_UPLOAD_BYTES ?>;
+    const deleteToken = <?= json_encode($deleteToken) ?>;
+    let deadline = Date.now() + <?= uploader_remaining_ms($uploader) ?>;
+    let nextExpiryCheck = 0;
+    let stopped = false;
+
+    function uploaderAction(action) {
+      const url = new URL(location.href);
+      url.searchParams.set('action', action);
+      return url;
+    }
+
+    function showStatus(message) {
+      status.textContent = message;
+      status.hidden = false;
+    }
+
+    function stopUploader(message) {
+      stopped = true;
+      clearInterval(countdown);
+      controls.hidden = form.hidden = true;
+      showStatus(message);
+    }
+
+    async function checkExpiry() {
+      try {
+        const response = await fetch(uploaderAction('expiry'), {cache: 'no-store'});
+        if (response.status === 410 || response.status === 404) {
+          stopUploader(response.status === 410 ? await response.text() : 'The uploader is no longer available.');
+        } else if (response.ok) {
+          const result = await response.json();
+          deadline = Date.now() + result.remainingMs;
+          nextExpiryCheck = Date.now() + 1000;
+        } else {
+          throw new Error('Could not confirm expiry');
+        }
+      } catch {
+        showStatus('Waiting to confirm the uploader expired.');
+        nextExpiryCheck = Date.now() + 5000;
+      }
+    }
+
+    function updateCountdown() {
+      const now = Date.now();
+      const seconds = Math.ceil(Math.max(0, deadline - now) / 1000);
+      timeLeft.textContent = `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+      if (seconds === 0 && now >= nextExpiryCheck) {
+        nextExpiryCheck = Infinity;
+        void checkExpiry();
+      }
+    }
+
+    const countdown = setInterval(updateCountdown, 1000);
+    updateCountdown();
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && !stopped) updateCountdown();
+    });
+
+    deleteButton.addEventListener('click', async () => {
+      if (!window.confirm('Delete this uploader from the server now?')) return;
+      deleteButton.disabled = true;
+      try {
+        const response = await fetch(uploaderAction('delete'), {
+          method: 'POST', headers: {'X-Upload-Delete': deleteToken}, cache: 'no-store'
+        });
+        if (response.ok || response.status === 410 || response.status === 404) {
+          stopUploader(response.status === 404 ? 'The uploader is no longer available.' : await response.text());
+        } else {
+          showStatus('Could not delete the uploader (HTTP ' + response.status + ').');
+        }
+      } catch {
+        showStatus('Could not reach the server. Refresh to check whether the uploader was deleted.');
+      } finally {
+        deleteButton.disabled = stopped;
+      }
+    });
 
     async function upload(file) {
       const data = new FormData();
@@ -572,7 +745,9 @@ if ($method !== 'GET') {
             item.textContent = `${file.name}: ${result.message}`;
             if (result.file === file.name) {
               const link = document.createElement('a');
-              link.href = `./${encodeURIComponent(result.file)}`;
+              link.href = `./${encodeURIComponent(result.file)}?check=${Date.now()}`;
+              link.target = '_blank';
+              link.rel = 'noopener';
               link.textContent = 'Open installer';
               item.append(' ', link);
             }
