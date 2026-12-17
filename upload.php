@@ -2,152 +2,514 @@
 declare(strict_types=1);
 
 /*
- * Serve over HTTPS with PHP 7.4 or later. Sign in as "upload" with the password
- * used to create the configured hash. PHP must be able to write to this folder.
- * Uploads are stored here as guarded PHP files. Use the uploader's download
- * links to retrieve the original files. This host must process .php files as PHP.
- * Set file_uploads=On, upload_max_filesize=20M, and post_max_size=21M or more.
- * The web server's request limit must also leave room for multipart form data.
+ * Serve over HTTPS with PHP 7.4 or later. Sign in as "upload" with the
+ * password used to create the configured hash. Place this page beside your
+ * existing Duplicator backup. It compares the uploaded installer to the
+ * matching installer embedded in that backup before saving the original file.
+ * Set upload_max_filesize=20M and post_max_size=21M or more.
  */
 
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
-const STORED_FILE_HEADER = "<?php http_response_code(404); exit; __halt_compiler();\n";
+const LEGACY_UPLOAD_HEADER = "<?php http_response_code(404); exit; __halt_compiler();\n";
 
-header('Cache-Control: no-store');
-header('X-Content-Type-Options: nosniff');
-header('X-Frame-Options: DENY');
+/** Compare a browser upload against one named, root-level Duplicator member. */
+function daf_matches_installer(string $archivePath, string $memberName, string $installerBytes): bool
+{
+    if ($memberName === '' || strpbrk($memberName, "/\\\0") !== false) {
+        throw new RuntimeException('Expected a root-level installer name.');
+    }
+    if ($installerBytes === '' || strlen($installerBytes) > 20 * 1024 * 1024) {
+        return false;
+    }
 
-function fail(int $code, string $message): void
+    clearstatcache(true, $archivePath);
+    $entry = @lstat($archivePath);
+    if ($entry === false || ($entry['mode'] & 0170000) !== 0100000) {
+        throw new RuntimeException('The matching archive must be a regular file.');
+    }
+    $archive = @fopen($archivePath, 'rb');
+    if ($archive === false) {
+        throw new RuntimeException('The matching archive could not be opened.');
+    }
+    try {
+        $opened = fstat($archive);
+        if ($opened === false || ($opened['mode'] & 0170000) !== 0100000
+            || $opened['dev'] !== $entry['dev'] || $opened['ino'] !== $entry['ino']) {
+            throw new RuntimeException('The matching archive changed while opening it.');
+        }
+        return (new DafInstallerComparison($archive, $opened['size']))->matches($memberName, $installerBytes);
+    } finally {
+        fclose($archive);
+    }
+}
+
+final class DafInstallerComparison
+{
+    private const ARCHIVE_INDEX = '__dup__archive__index.json';
+    private const COMPRESSED = 1;
+    private const ENCRYPTED = 2;
+    private const MAX_BLOCK_BYTES = 21 * 1024 * 1024;
+    private const MAX_ENCODED_FILE_BYTES = 42 * 1024 * 1024;
+
+    /** @var resource */
+    private $archive;
+    private int $archiveSize;
+    private bool $legacy;
+    private int $archiveFlags;
+    private int $recordsLeft = 500000;
+    private float $deadline;
+
+    /** @param resource $archive */
+    public function __construct($archive, int $archiveSize)
+    {
+        $this->archive = $archive;
+        $this->archiveSize = $archiveSize;
+        $this->deadline = microtime(true) + 8;
+
+        $this->expect('<A>');
+        $version = $this->field('V', 24);
+        if (preg_match('/\A[1-5](?:\.[0-9]+){2}\z/', $version) !== 1) {
+            throw new RuntimeException('Unsupported Duplicator archive version.');
+        }
+        $this->legacy = version_compare($version, '5.0.0', '<');
+        if ($this->legacy) {
+            $compressed = filter_var($this->field('C', 8), FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+            if ($compressed === null) {
+                throw new RuntimeException('Invalid archive compression setting.');
+            }
+            $this->archiveFlags = $compressed ? self::COMPRESSED : 0;
+        } else {
+            $this->archiveFlags = $this->flags();
+            if ($this->field('P', 256) !== '') {
+                throw new RuntimeException('Encrypted Duplicator archives are unsupported.');
+            }
+        }
+        $this->expect('</A>');
+    }
+
+    public function matches(string $memberName, string $installerBytes): bool
+    {
+        $start = $this->position();
+        $first = $this->record();
+        if ($first !== null && $first['type'] === 'F' && $first['name'] === self::ARCHIVE_INDEX) {
+            $indexOffset = $this->extraOffset($first);
+            if ($indexOffset !== 0) {
+                $this->seek($indexOffset);
+            }
+        } else {
+            $this->seek($start);
+        }
+
+        while (($record = $this->record()) !== null) {
+            if ($record['type'] !== 'F') {
+                continue;
+            }
+            if ($record['name'] !== $memberName) {
+                $this->consumeFile($record);
+                continue;
+            }
+            if ($record['size'] !== strlen($installerBytes)) {
+                return false;
+            }
+            $matches = true;
+            $this->consumeFile($record, static function (string $block, int $offset) use ($installerBytes, &$matches): void {
+                if ($block !== substr($installerBytes, $offset, strlen($block))) {
+                    $matches = false;
+                }
+            });
+            return $matches;
+        }
+        return false;
+    }
+
+    private function extraOffset(array $record): int
+    {
+        if ($record['size'] === 0 || $record['size'] > 4096) {
+            throw new RuntimeException('Invalid Duplicator archive index size.');
+        }
+        $content = '';
+        $this->consumeFile($record, static function (string $block) use (&$content): void {
+            $content .= $block;
+        });
+        $index = json_decode(rtrim($content, "\0"), true, 8);
+        if (!is_array($index)) {
+            throw new RuntimeException('Invalid Duplicator archive index.');
+        }
+        $offset = $index['extraPos'] ?? 0;
+        if ($offset === 0) {
+            return 0;
+        }
+        if (!is_int($offset) || $offset < $this->position() || $offset >= $this->archiveSize) {
+            throw new RuntimeException('The archive index points outside the file records.');
+        }
+        return $offset;
+    }
+
+    private function record(): ?array
+    {
+        if ($this->position() === $this->archiveSize) {
+            return null;
+        }
+        $this->checkBudget();
+        $marker = $this->read(3);
+        if ($marker !== '<D>' && $marker !== '<F>') {
+            throw new RuntimeException('Invalid Duplicator member header.');
+        }
+        $type = $marker[1];
+        $size = $type === 'F' ? $this->number('FS') : 0;
+        $this->field('MT', 24);
+        $this->field('P', 24);
+        $flags = $type === 'F' && !$this->legacy ? $this->flags() : $this->archiveFlags;
+        if ($type === 'F') {
+            $this->field('HA', 32);
+        }
+        $length = $this->number('RPL');
+        if ($length < 1 || $length > 4096) {
+            throw new RuntimeException('Invalid Duplicator member path length.');
+        }
+        $this->expect('<RP>');
+        $name = $this->read($length);
+        $this->expect('</RP></' . $type . '>');
+        return ['type' => $type, 'size' => $size, 'flags' => $flags, 'name' => $name];
+    }
+
+    private function consumeFile(array $record, ?callable $onBlock = null): void
+    {
+        $offset = 0;
+        $storedTotal = 0;
+        while ($offset < $record['size']) {
+            $this->checkBudget();
+            $this->expect('<G>');
+            $size = $this->number('OS');
+            $storedSize = $this->number('SS');
+            $hash = $this->field('HA', 32);
+            $this->expect('</G>');
+            if ($size < 1 || $size > $record['size'] - $offset || $storedSize < 1
+                || $storedSize > $this->archiveSize - $this->position()) {
+                throw new RuntimeException('Invalid Duplicator data block size.');
+            }
+            if ($onBlock === null) {
+                $this->seek($this->position() + $storedSize);
+            } else {
+                $storedTotal += $storedSize;
+                if ($storedSize > self::MAX_BLOCK_BYTES || $storedTotal > self::MAX_ENCODED_FILE_BYTES) {
+                    throw new RuntimeException('The stored member exceeds the archive verification limit.');
+                }
+                $stored = $this->read($storedSize);
+                $block = ($record['flags'] & self::COMPRESSED) !== 0 ? @gzinflate($stored, $size) : $stored;
+                if ($block === false || strlen($block) !== $size
+                    || hash('crc32b', $this->legacy ? $stored : $block) !== strtolower($hash)) {
+                    throw new RuntimeException('Duplicator data block failed its integrity check.');
+                }
+                $onBlock($block, $offset);
+            }
+            $offset += $size;
+        }
+    }
+
+    private function flags(): int
+    {
+        $this->expect('<X>');
+        $flags = unpack('v', $this->read(2))[1];
+        $this->expect('</X>');
+        if (($flags & self::ENCRYPTED) !== 0) {
+            throw new RuntimeException('Encrypted Duplicator archives are unsupported.');
+        }
+        if (($flags & ~self::COMPRESSED) !== 0) {
+            throw new RuntimeException('Unsupported Duplicator archive flags.');
+        }
+        return $flags;
+    }
+
+    private function number(string $name): int
+    {
+        $value = $this->field($name, 20);
+        if (preg_match('/\A[0-9]+\z/', $value) !== 1) {
+            throw new RuntimeException('Invalid numeric Duplicator field.');
+        }
+        $value = ltrim($value, '0');
+        $limit = (string) PHP_INT_MAX;
+        if (strlen($value) > strlen($limit) || (strlen($value) === strlen($limit) && strcmp($value, $limit) > 0)) {
+            throw new RuntimeException('Duplicator size exceeds this server’s integer range.');
+        }
+        return (int) $value;
+    }
+
+    private function field(string $name, int $maxLength): string
+    {
+        $this->expect('<' . $name . '>');
+        $start = $this->position();
+        $end = '</' . $name . '>';
+        $value = stream_get_line($this->archive, $maxLength + strlen($end) + 1, $end);
+        if ($value === false || strlen($value) > $maxLength
+            || $this->position() - $start !== strlen($value) + strlen($end)) {
+            throw new RuntimeException('Invalid Duplicator archive field.');
+        }
+        return $value;
+    }
+
+    private function position(): int
+    {
+        $position = ftell($this->archive);
+        if ($position === false) {
+            throw new RuntimeException('Could not read the archive position.');
+        }
+        return $position;
+    }
+
+    private function expect(string $bytes): void
+    {
+        if ($this->read(strlen($bytes)) !== $bytes) {
+            throw new RuntimeException('Unexpected Duplicator archive marker.');
+        }
+    }
+
+    private function read(int $length): string
+    {
+        if ($length > $this->archiveSize - $this->position()) {
+            throw new RuntimeException('Truncated Duplicator archive.');
+        }
+        $bytes = fread($this->archive, $length);
+        if ($bytes === false || strlen($bytes) !== $length) {
+            throw new RuntimeException('Truncated Duplicator archive.');
+        }
+        return $bytes;
+    }
+
+    private function seek(int $offset): void
+    {
+        if ($offset < 0 || $offset > $this->archiveSize || fseek($this->archive, $offset) !== 0) {
+            throw new RuntimeException('Invalid Duplicator archive position.');
+        }
+    }
+
+    private function checkBudget(): void
+    {
+        $this->recordsLeft--;
+        if ($this->recordsLeft < 0 || microtime(true) > $this->deadline) {
+            throw new RuntimeException('The archive exceeded the verification scan limit.');
+        }
+    }
+}
+
+function stop(int $code, string $message): void
 {
     http_response_code($code);
     header('Content-Type: text/plain; charset=utf-8');
     exit($message);
 }
 
-function upload_response(int $code, string $message, ?string $id = null): void
+function respond(int $code, string $message, ?string $file = null): void
 {
     http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
-    echo json_encode(['message' => $message, 'id' => $id], JSON_INVALID_UTF8_SUBSTITUTE);
+    echo json_encode(['message' => $message, 'file' => $file], JSON_INVALID_UTF8_SUBSTITUTE);
     exit;
 }
 
-function stored_file(string $id): string
+function zip_matches_installer(string $archive, string $member, string $installer): bool
 {
-    return __DIR__ . DIRECTORY_SEPARATOR . 'upload-' . $id . '.php';
+    if (!class_exists('ZipArchive')) {
+        throw new RuntimeException('Enable PHP’s ZIP extension to check this backup.');
+    }
+    $zip = new ZipArchive();
+    if ($zip->open($archive, ZipArchive::CHECKCONS) !== true) {
+        throw new RuntimeException('PHP could not open the ZIP backup.');
+    }
+    try {
+        $entry = $zip->statName($member);
+        $size = strlen($installer);
+        if ($entry === false || $entry['size'] !== $size) {
+            return false;
+        }
+        $reader = $zip->getStream($member);
+        if ($reader === false) {
+            throw new RuntimeException('PHP could not read the installer in this ZIP backup.');
+        }
+        try {
+            for ($offset = 0; $offset < $size; $offset += strlen($chunk)) {
+                $chunk = @fread($reader, min(65536, $size - $offset));
+                if ($chunk === false || $chunk === '' || $chunk !== substr($installer, $offset, strlen($chunk))) {
+                    return false;
+                }
+            }
+            return @fread($reader, 1) === '';
+        } finally {
+            fclose($reader);
+        }
+    } finally {
+        $zip->close();
+    }
 }
 
-function encoded_length(int $size): int
+function matches_legacy_wrapper(string $path, string $name, string $installer): bool
 {
-    return 4 * intdiv($size + 2, 3);
+    $reader = @fopen($path, 'rb');
+    if ($reader === false) {
+        return false;
+    }
+    try {
+        if (fgets($reader, 128) !== LEGACY_UPLOAD_HEADER) {
+            return false;
+        }
+        $meta = json_decode(fgets($reader, 2048) ?: '', true);
+        if (($meta['name'] ?? null) !== $name || ($meta['size'] ?? null) !== strlen($installer)) {
+            return false;
+        }
+        if (stream_filter_append($reader, 'convert.base64-decode', STREAM_FILTER_READ) === false) {
+            return false;
+        }
+        return stream_get_contents($reader, strlen($installer) + 1) === $installer;
+    } finally {
+        fclose($reader);
+    }
 }
 
-function download_upload(string $id): void
+function publish_installer(string $name, string $installer): void
 {
-    if (preg_match('/\A[a-f0-9]{32}\z/', $id) !== 1) {
-        fail(404, 'File not found.');
+    $target = __DIR__ . DIRECTORY_SEPARATOR . $name;
+    if (is_link($target)) {
+        respond(409, 'A different file already uses this name.');
     }
-    $file = stored_file($id);
-    $source = is_link($file) ? false : @fopen($file, 'rb');
-    if ($source === false || fgets($source, 128) !== STORED_FILE_HEADER) {
-        fail(404, 'File not found.');
+    $replaceWrapper = false;
+    if (file_exists($target)) {
+        if (is_file($target) && @file_get_contents($target, false, null, 0, strlen($installer) + 1) === $installer) {
+            respond(200, 'Already saved.', $name);
+        }
+        $replaceWrapper = is_file($target) && matches_legacy_wrapper($target, $name, $installer);
+        if (!$replaceWrapper) {
+            respond(409, 'A different file already uses this name.');
+        }
     }
-    $metadata = json_decode(fgets($source, 2048) ?: '', true);
-    $name = $metadata['name'] ?? null;
-    $size = $metadata['size'] ?? null;
-    if (!is_string($name) || !is_int($size) || $size < 0 || $size > MAX_UPLOAD_BYTES
-        || (fstat($source)['size'] ?? -1) !== ftell($source) + encoded_length($size)
-        || stream_filter_append($source, 'convert.base64-decode', STREAM_FILTER_READ) === false) {
-        fail(404, 'Stored file is incomplete.');
+
+    $stage = __DIR__ . DIRECTORY_SEPARATOR . '.duplicator-' . bin2hex(random_bytes(16)) . '.tmp';
+    $writer = @fopen($stage, 'xb');
+    if ($writer === false) {
+        respond(500, 'PHP could not write to the folder containing this uploader.');
     }
-    header('Content-Type: application/octet-stream');
-    header('Content-Length: ' . $size);
-    header("Content-Disposition: attachment; filename=\"download\"; filename*=UTF-8''" . rawurlencode($name));
-    fpassthru($source);
-    fclose($source);
-    exit;
+    @chmod($stage, 0600);
+    $written = @fwrite($writer, $installer);
+    $closed = fclose($writer);
+    $saved = false;
+    if ($written === strlen($installer) && $closed) {
+        // The stage contains only bytes already verified against the backup.
+        @chmod($stage, 0644);
+        if ($replaceWrapper) {
+            $saved = @rename($stage, $target);
+        } elseif (function_exists('link')) {
+            $saved = @link($stage, $target);
+        }
+        if (!$saved && !$replaceWrapper) {
+            $reserve = @fopen($target, 'xb');
+            if ($reserve !== false) {
+                fclose($reserve);
+                $saved = @rename($stage, $target);
+                if (!$saved) {
+                    @unlink($target);
+                }
+            }
+        }
+    }
+    if (file_exists($stage)) {
+        @unlink($stage);
+    }
+    if (!$saved) {
+        respond(500, 'PHP could not publish the installer in this folder.');
+    }
+    respond(201, 'Saved.', $name);
 }
+
+header('Cache-Control: no-store');
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: DENY');
 
 $https = strtolower($_SERVER['HTTPS'] ?? '');
 $localDevelopment = PHP_SAPI === 'cli-server'
     && in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true);
 if (!in_array($https, ['on', '1'], true) && !$localDevelopment) {
-    fail(403, 'HTTPS is required.');
+    stop(403, 'HTTPS is required.');
 }
 
 $passwordHash = '$2y$12$hnz1j6JVFV8/95Vta8avIu5gwTcUqY7r5t.0RYEWEFO/lqWnKyLqK';
 if (($_SERVER['PHP_AUTH_USER'] ?? '') !== 'upload'
     || !password_verify($_SERVER['PHP_AUTH_PW'] ?? '', $passwordHash)) {
     header('WWW-Authenticate: Basic realm="File upload"');
-    fail(401, 'Sign in to upload files.');
+    stop(401, 'Sign in to upload files.');
 }
 
 $method = $_SERVER['REQUEST_METHOD'] ?? '';
-if ($method === 'GET' && isset($_GET['download'])) {
-    download_upload(is_string($_GET['download']) ? $_GET['download'] : '');
-}
 if ($method === 'POST') {
     if (($_SERVER['HTTP_X_UPLOAD_REQUEST'] ?? '') !== '1') {
-        upload_response(403, 'Upload request rejected.');
+        respond(403, 'Upload request rejected.');
     }
-
     $file = $_FILES['file'] ?? [];
     $error = $file['error'] ?? null;
     if ($error === UPLOAD_ERR_INI_SIZE || $error === UPLOAD_ERR_FORM_SIZE) {
-        upload_response(413, 'The file exceeds the server upload limit (20 MB maximum).');
-    }
-    if ($error === null || $error === UPLOAD_ERR_NO_FILE) {
-        upload_response(400, 'No file received. Check the server’s upload settings.');
-    }
-    if ($error === UPLOAD_ERR_PARTIAL) {
-        upload_response(400, 'Upload was interrupted. Try again.');
+        respond(413, 'The file exceeds the server upload limit (20 MB maximum).');
     }
     if ($error !== UPLOAD_ERR_OK) {
-        upload_response(400, 'The server could not receive the file.');
+        respond(400, 'No complete file received. Try again or check PHP’s upload settings.');
     }
 
-    $tmpFile = $file['tmp_name'];
-    $size = is_uploaded_file($tmpFile) ? @filesize($tmpFile) : false;
-    if ($size === false) {
-        upload_response(400, 'Could not verify the uploaded file.');
+    $tmp = $file['tmp_name'];
+    $size = is_uploaded_file($tmp) ? @filesize($tmp) : false;
+    if ($size === false || $size === 0) {
+        respond(400, 'Could not read the uploaded installer.');
     }
     if ($size > MAX_UPLOAD_BYTES) {
-        upload_response(413, 'The file exceeds 20 MB.');
+        respond(413, 'The file exceeds 20 MB.');
     }
 
     $name = $file['name'];
-    if ($name === '' || strlen($name) > 240 || $name[0] === '.'
-        || rtrim($name, '. ') !== $name || strpbrk($name, "<>:\"/\\|?*") !== false
-        || preg_match('/[\x00-\x1F\x7F]/', $name) === 1
-        || preg_match('/^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?: *\.|$)/iu', $name) !== 0) {
-        upload_response(400, 'Use a valid filename.');
+    if (preg_match('/\A(?:([a-zA-Z0-9][a-zA-Z0-9._-]{0,219})_)?installer\.php\z/', $name, $names) !== 1) {
+        respond(400, 'Choose the original Duplicator installer PHP file.');
+    }
+    $stem = $names[1] ?? '';
+    $backupNames = $stem === '' ? (@scandir(__DIR__) ?: []) : [$stem . '_archive.daf', $stem . '_archive.zip'];
+    $archives = [];
+    foreach ($backupNames as $backupName) {
+        $path = __DIR__ . DIRECTORY_SEPARATOR . $backupName;
+        if (preg_match('/\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,219}_archive\.(daf|zip)\z/', $backupName)
+            && !is_link($path) && is_file($path)) {
+            $archives[] = $path;
+        }
+    }
+    if (!$archives) {
+        respond(422, 'The matching Duplicator backup must already be in this folder.');
+    }
+    if ($stem === '' && count($archives) !== 1) {
+        respond(409, 'This folder has several backups. Choose the full installer filename from Duplicator.');
     }
 
-    $source = @fopen($tmpFile, 'rb');
-    if ($source === false || stream_filter_append($source, 'convert.base64-encode', STREAM_FILTER_READ) === false) {
-        upload_response(500, 'Could not read the uploaded file.');
+    $installer = @file_get_contents($tmp, false, null, 0, MAX_UPLOAD_BYTES + 1);
+    if ($installer === false || strlen($installer) !== $size) {
+        respond(400, 'Could not read the complete uploaded installer.');
     }
-    $uploadId = bin2hex(random_bytes(16));
-    $destination = stored_file($uploadId);
-    $output = @fopen($destination, 'xb');
-    if ($output === false) {
-        upload_response(500, 'PHP could not write to the folder containing upload.php.');
+    $readerError = null;
+    foreach ($archives as $archive) {
+        if (!preg_match('/\A(.+)_archive\.(daf|zip)\z/', basename($archive), $backup)) {
+            continue;
+        }
+        $memberNames = [$backup[1] . '_installer-backup.php', 'installer-backup.php'];
+        try {
+            foreach ($memberNames as $member) {
+                $matches = $backup[2] === 'daf'
+                    ? daf_matches_installer($archive, $member, $installer)
+                    : zip_matches_installer($archive, $member, $installer);
+                if ($matches) {
+                    publish_installer($name, $installer);
+                }
+            }
+        } catch (RuntimeException $error) {
+            $readerError = $error->getMessage();
+        }
     }
-    $header = STORED_FILE_HEADER . json_encode(['name' => $name, 'size' => $size]) . "\n";
-    $saved = @fwrite($output, $header) === strlen($header)
-        && @stream_copy_to_stream($source, $output) === encoded_length($size);
-    $closed = fclose($output);
-    fclose($source);
-    if (!$saved || !$closed) {
-        @unlink($destination);
-        upload_response(500, 'Could not save the entire file.');
-    }
-    upload_response(201, 'Uploaded.', $uploadId);
+    respond(422, $readerError ?? 'The uploaded file does not match the installer stored in this backup.');
 }
 
 if ($method !== 'GET') {
     header('Allow: GET, POST');
-    fail(405, 'Method not allowed.');
+    stop(405, 'Method not allowed.');
 }
 ?>
 <!doctype html>
@@ -155,7 +517,7 @@ if ($method !== 'GET') {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Upload files</title>
+  <title>Upload Duplicator installers</title>
   <style>
     body{font:16px system-ui,sans-serif;margin:2rem auto;max-width:42rem;padding:0 1rem}
     label{display:block;font-weight:600;margin-bottom:.5rem}
@@ -166,13 +528,14 @@ if ($method !== 'GET') {
   </style>
 </head>
 <body>
-  <h1>Upload files</h1>
+  <h1>Upload Duplicator installers</h1>
+  <p>Place each matching backup in this folder before submitting its installer.</p>
   <form id="upload-form">
-    <label for="files">Choose files (20 MB maximum per file)</label>
-    <input id="files" type="file" multiple required>
+    <label for="files">Choose installers (20 MB maximum per file)</label>
+    <input id="files" type="file" accept=".php" multiple required>
     <button type="submit">Upload</button>
   </form>
-  <noscript>Enable JavaScript to upload files.</noscript>
+  <noscript>Enable JavaScript to upload installers.</noscript>
   <ul id="results" aria-live="polite"></ul>
   <script>
     const form = document.getElementById('upload-form');
@@ -197,22 +560,21 @@ if ($method !== 'GET') {
 
     form.addEventListener('submit', async event => {
       event.preventDefault();
-      const files = Array.from(picker.files);
       results.replaceChildren();
       picker.disabled = button.disabled = true;
       try {
-        for (const file of files) {
+        for (const file of picker.files) {
           const item = document.createElement('li');
           item.textContent = `${file.name}: Uploading…`;
           results.appendChild(item);
           try {
             const result = file.size > maxBytes ? {message: 'The file exceeds 20 MB.'} : await upload(file);
             item.textContent = `${file.name}: ${result.message}`;
-            if (/^[a-f0-9]{32}$/.test(result.id)) {
-              const download = document.createElement('a');
-              download.href = `?download=${result.id}`;
-              download.textContent = 'Download';
-              item.append(' ', download);
+            if (result.file === file.name) {
+              const link = document.createElement('a');
+              link.href = `./${encodeURIComponent(result.file)}`;
+              link.textContent = 'Open installer';
+              item.append(' ', link);
             }
           } catch {
             item.textContent = `${file.name}: Upload failed. Check the connection and try again.`;
