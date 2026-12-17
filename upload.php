@@ -2,17 +2,16 @@
 declare(strict_types=1);
 
 /*
- * Standalone upload page. Serve over HTTPS with PHP 7.4 or later.
- * Set these environment variables in the PHP worker:
- *   UPLOAD_PASSWORD_HASH  Output of PHP password_hash($password, PASSWORD_DEFAULT).
- *   UPLOAD_DIR            Absolute path to a private, writable directory outside
- *                         every web root and web server alias, including this script's folder.
- * Sign in with username "upload" and the password used to create the hash.
+ * Serve over HTTPS with PHP 7.4 or later. Sign in as "upload" with the password
+ * used to create the configured hash. PHP must be able to write to this folder.
+ * Uploads are stored here as guarded PHP files. Use the uploader's download
+ * links to retrieve the original files. This host must process .php files as PHP.
  * Set file_uploads=On, upload_max_filesize=20M, and post_max_size=21M or more.
  * The web server's request limit must also leave room for multipart form data.
  */
 
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+const STORED_FILE_HEADER = "<?php http_response_code(404); exit; __halt_compiler();\n";
 
 header('Cache-Control: no-store');
 header('X-Content-Type-Options: nosniff');
@@ -25,18 +24,48 @@ function fail(int $code, string $message): void
     exit($message);
 }
 
-function upload_response(int $code, string $message): void
+function upload_response(int $code, string $message, ?string $id = null): void
 {
     http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
-    echo json_encode(['message' => $message], JSON_INVALID_UTF8_SUBSTITUTE);
+    echo json_encode(['message' => $message, 'id' => $id], JSON_INVALID_UTF8_SUBSTITUTE);
     exit;
 }
 
-function path_prefix(string $path): string
+function stored_file(string $id): string
 {
-    $path = rtrim($path, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
-    return DIRECTORY_SEPARATOR === '\\' ? strtolower($path) : $path;
+    return __DIR__ . DIRECTORY_SEPARATOR . 'upload-' . $id . '.php';
+}
+
+function encoded_length(int $size): int
+{
+    return 4 * intdiv($size + 2, 3);
+}
+
+function download_upload(string $id): void
+{
+    if (preg_match('/\A[a-f0-9]{32}\z/', $id) !== 1) {
+        fail(404, 'File not found.');
+    }
+    $file = stored_file($id);
+    $source = is_link($file) ? false : @fopen($file, 'rb');
+    if ($source === false || fgets($source, 128) !== STORED_FILE_HEADER) {
+        fail(404, 'File not found.');
+    }
+    $metadata = json_decode(fgets($source, 2048) ?: '', true);
+    $name = $metadata['name'] ?? null;
+    $size = $metadata['size'] ?? null;
+    if (!is_string($name) || !is_int($size) || $size < 0 || $size > MAX_UPLOAD_BYTES
+        || (fstat($source)['size'] ?? -1) !== ftell($source) + encoded_length($size)
+        || stream_filter_append($source, 'convert.base64-decode', STREAM_FILTER_READ) === false) {
+        fail(404, 'Stored file is incomplete.');
+    }
+    header('Content-Type: application/octet-stream');
+    header('Content-Length: ' . $size);
+    header("Content-Disposition: attachment; filename=\"download\"; filename*=UTF-8''" . rawurlencode($name));
+    fpassthru($source);
+    fclose($source);
+    exit;
 }
 
 $https = strtolower($_SERVER['HTTPS'] ?? '');
@@ -45,30 +74,18 @@ $localDevelopment = PHP_SAPI === 'cli-server'
 if (!in_array($https, ['on', '1'], true) && !$localDevelopment) {
     fail(403, 'HTTPS is required.');
 }
+
 $passwordHash = '$2y$12$hnz1j6JVFV8/95Vta8avIu5gwTcUqY7r5t.0RYEWEFO/lqWnKyLqK';
-if ($passwordHash === false || $passwordHash === '') {
-    fail(503, 'Upload service is not configured.');
-}
 if (($_SERVER['PHP_AUTH_USER'] ?? '') !== 'upload'
     || !password_verify($_SERVER['PHP_AUTH_PW'] ?? '', $passwordHash)) {
     header('WWW-Authenticate: Basic realm="File upload"');
     fail(401, 'Sign in to upload files.');
 }
 
-$configuredDir = getenv('UPLOAD_DIR') ?: '';
-$storage = $configuredDir === '' ? false : realpath($configuredDir);
-$documentRoot = empty($_SERVER['DOCUMENT_ROOT']) ? false : realpath($_SERVER['DOCUMENT_ROOT']);
-$scriptDir = realpath(__DIR__);
-if ($storage === false || $documentRoot === false || $scriptDir === false
-    || !is_dir($storage) || !is_writable($storage)
-    || strpos(path_prefix($storage), path_prefix($documentRoot)) === 0
-    || strpos(path_prefix($documentRoot), path_prefix($storage)) === 0
-    || strpos(path_prefix($storage), path_prefix($scriptDir)) === 0
-    || strpos(path_prefix($scriptDir), path_prefix($storage)) === 0) {
-    fail(503, 'Configure a writable upload directory outside the web root.');
-}
-
 $method = $_SERVER['REQUEST_METHOD'] ?? '';
+if ($method === 'GET' && isset($_GET['download'])) {
+    download_upload(is_string($_GET['download']) ? $_GET['download'] : '');
+}
 if ($method === 'POST') {
     if (($_SERVER['HTTP_X_UPLOAD_REQUEST'] ?? '') !== '1') {
         upload_response(403, 'Upload request rejected.');
@@ -106,20 +123,26 @@ if ($method === 'POST') {
         upload_response(400, 'Use a valid filename.');
     }
 
-    $uploadId = bin2hex(random_bytes(12));
-    $uploadDir = $storage . DIRECTORY_SEPARATOR . $uploadId;
-    if (!@mkdir($uploadDir, 0700)) {
-        upload_response(500, 'Could not create the upload folder.');
+    $source = @fopen($tmpFile, 'rb');
+    if ($source === false || stream_filter_append($source, 'convert.base64-encode', STREAM_FILTER_READ) === false) {
+        upload_response(500, 'Could not read the uploaded file.');
     }
-    $destination = $uploadDir . DIRECTORY_SEPARATOR . $name;
-    if (!@copy($tmpFile, $destination)) {
-        if (is_file($destination)) {
-            @unlink($destination);
-        }
-        @rmdir($uploadDir);
-        upload_response(500, 'Could not save the uploaded file.');
+    $uploadId = bin2hex(random_bytes(16));
+    $destination = stored_file($uploadId);
+    $output = @fopen($destination, 'xb');
+    if ($output === false) {
+        upload_response(500, 'PHP could not write to the folder containing upload.php.');
     }
-    upload_response(201, 'Saved to ' . $uploadId . '/' . $name);
+    $header = STORED_FILE_HEADER . json_encode(['name' => $name, 'size' => $size]) . "\n";
+    $saved = @fwrite($output, $header) === strlen($header)
+        && @stream_copy_to_stream($source, $output) === encoded_length($size);
+    $closed = fclose($output);
+    fclose($source);
+    if (!$saved || !$closed) {
+        @unlink($destination);
+        upload_response(500, 'Could not save the entire file.');
+    }
+    upload_response(201, 'Uploaded.', $uploadId);
 }
 
 if ($method !== 'GET') {
@@ -165,12 +188,11 @@ if ($method !== 'GET') {
         method: 'POST', headers: {'X-Upload-Request': '1'}, body: data
       });
       if ((response.headers.get('Content-Type') || '').includes('application/json')) {
-        const result = await response.json();
-        return result.message;
+        return response.json();
       }
-      return response.status === 413
+      return {message: response.status === 413
         ? 'The request exceeded the web server’s upload limit.'
-        : `Upload failed (HTTP ${response.status}).`;
+        : `Upload failed (HTTP ${response.status}).`};
     }
 
     form.addEventListener('submit', async event => {
@@ -184,8 +206,14 @@ if ($method !== 'GET') {
           item.textContent = `${file.name}: Uploading…`;
           results.appendChild(item);
           try {
-            const message = file.size > maxBytes ? 'The file exceeds 20 MB.' : await upload(file);
-            item.textContent = `${file.name}: ${message}`;
+            const result = file.size > maxBytes ? {message: 'The file exceeds 20 MB.'} : await upload(file);
+            item.textContent = `${file.name}: ${result.message}`;
+            if (/^[a-f0-9]{32}$/.test(result.id)) {
+              const download = document.createElement('a');
+              download.href = `?download=${result.id}`;
+              download.textContent = 'Download';
+              item.append(' ', download);
+            }
           } catch {
             item.textContent = `${file.name}: Upload failed. Check the connection and try again.`;
           }
