@@ -45,8 +45,7 @@ $localDevelopment = PHP_SAPI === 'cli-server'
 if (!in_array($https, ['on', '1'], true) && !$localDevelopment) {
     fail(403, 'HTTPS is required.');
 }
-
-$passwordHash = getenv('$2y$12$hnz1j6JVFV8/95Vta8avIu5gwTcUqY7r5t.0RYEWEFO/lqWnKyLqK');
+$passwordHash = '$2y$12$hnz1j6JVFV8/95Vta8avIu5gwTcUqY7r5t.0RYEWEFO/lqWnKyLqK';
 if ($passwordHash === false || $passwordHash === '') {
     fail(503, 'Upload service is not configured.');
 }
